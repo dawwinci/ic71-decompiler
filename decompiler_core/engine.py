@@ -3,7 +3,15 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, List, Optional, Tuple
 
-from .utils import IDENT_RE, php_literal, safe_name, safe_qualified, strip_redundant_parens, unwrap
+from .utils import (
+    IDENT_RE,
+    QUALIFIED_IDENT_RE,
+    php_literal,
+    safe_name,
+    safe_qualified,
+    strip_redundant_parens,
+    unwrap,
+)
 
 SUPERGLOBALS = {
     "_GET",
@@ -273,12 +281,9 @@ class Decompiler:
             expr = self.canonical_function_name(unwrap(init["op2"].get("literal")))
         elif init_name == "ZEND_INIT_METHOD_CALL":
             recv = self.expr(init["op1"], st) or "$this"
-            method = unwrap(init["op2"].get("literal"))
-            expr = f"{recv}->{method}"
+            expr = f"{recv}->{self._member_name(init['op2'], st)}"
         elif init_name == "ZEND_INIT_STATIC_METHOD_CALL":
-            cls = self.expr(init["op1"], st) or str(unwrap(init["op1"].get("literal")))
-            method = unwrap(init["op2"].get("literal"))
-            expr = f"{cls}::{method}"
+            expr = f"{self._class_ref(init['op1'], st)}::{self._member_name(init['op2'], st)}"
         elif init_name == "ZEND_INIT_DYNAMIC_CALL":
             expr = self.dynamic_callee_expr(init, st)
         if not expr:
@@ -1482,6 +1487,22 @@ class Decompiler:
             return "{" + php_literal(val) + "}"
         return "{" + self.expr(operand, st) + "}"
 
+    def _class_ref(self, operand: Dict[str, Any], st: State) -> str:
+        """Class reference for `Cls::…` and callees. A constant class name is
+        validated as a (namespaced) identifier; a dynamic operand becomes its
+        expression (`$cls`); anything else falls back to a synthetic name so
+        decoded bytes are never spliced in as code."""
+        if operand.get("type_name") == "IS_CONST":
+            return safe_qualified(self._const_string(operand), "RecoveredClass")
+        return self.expr(operand, st) or "RecoveredClass"
+
+    @staticmethod
+    def _unresolved_comment(label: str, raw: Any) -> str:
+        """A `/* … */` marker that can never break out of its own comment:
+        the raw value is hex-encoded, so no byte sequence (including `*/`) can
+        terminate the comment early."""
+        return f"/* unresolved {label}: 0x{str(raw).encode('utf-8', 'replace').hex()} */"
+
     def _isset_var_target(self, op: Dict[str, Any], st: State) -> str:
         """Variable tested by ZEND_ISSET_ISEMPTY_VAR.
 
@@ -1586,7 +1607,9 @@ class Decompiler:
         if operand.get("type_name") == "IS_CONST":
             lit = unwrap(operand.get("literal"))
             if isinstance(lit, str):
-                return lit
+                # A valid name is a bareword callee; anything else becomes a
+                # quoted callable-string ('foo'(...) is valid PHP 7), never raw.
+                return lit if QUALIFIED_IDENT_RE.match(lit) else php_literal(lit)
         expr = self.expr(operand, st)
         if expr.startswith("$") or expr.startswith("_") or expr.replace("\\", "").replace("_", "").isalnum():
             return expr
@@ -1808,16 +1831,13 @@ class Decompiler:
             # A garbled class name cannot be spliced after `new ` (and PHP 7.1
             # has no `new (expr)`); emit a valid placeholder and flag the real
             # value in a comment instead of injecting it.
-            expr = f"new {cls}" if cls else f"new RecoveredClass /* unresolved class: {php_literal(raw_cls)} */"
+            expr = f"new {cls}" if cls else f"new RecoveredClass {self._unresolved_comment('class', raw_cls)}"
             st.call_stack.append({"expr": expr, "args": []})
         elif name == "ZEND_INIT_METHOD_CALL":
             recv = self.expr(op["op1"], st) or "$this"
             st.call_stack.append({"expr": f"{recv}->{self._member_name(op['op2'], st)}", "args": []})
         elif name == "ZEND_INIT_STATIC_METHOD_CALL":
-            cls = self._const_string(op["op1"]) or self.expr(op["op1"], st) or str(unwrap(op["op1"].get("literal")))
-            method_val = unwrap(op["op2"].get("literal"))
-            method = method_val if isinstance(method_val, str) and IDENT_RE.match(method_val) else "{" + php_literal(method_val) + "}"
-            st.call_stack.append({"expr": f"{cls}::{method}", "args": []})
+            st.call_stack.append({"expr": f"{self._class_ref(op['op1'], st)}::{self._member_name(op['op2'], st)}", "args": []})
         elif name == "ZEND_INIT_DYNAMIC_CALL":
             st.call_stack.append({"expr": self.dynamic_callee_expr(op, st), "args": []})
         elif name.startswith("ZEND_SEND_"):
