@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 from .engine import Decompiler
-from .utils import decode_hex_name_from_id, php_literal, safe_name, unwrap
+from .utils import decode_hex_name_from_id, php_literal, safe_name, safe_qualified, unwrap
 
 
 def _argument_defaults(oa: Dict[str, Any]) -> Dict[int, str]:
@@ -66,8 +66,11 @@ def method_modifiers(oa: Dict[str, Any]) -> str:
 
 
 def class_name_from_id(class_id: str) -> str:
-    name = decode_hex_name_from_id("class:", class_id)
-    return name or "RecoveredClass"
+    name = decode_hex_name_from_id("class:", class_id) or ""
+    # The declaration uses the unqualified name; a namespaced key keeps only its
+    # last segment, and anything not a valid identifier falls back to a synthetic
+    # name so the decoded bytes are never spliced into `class …`.
+    return safe_name(name.rsplit("\\", 1)[-1], "RecoveredClass")
 
 
 def _class_meta(ir: Dict[str, Any], cls_id: str) -> Dict[str, Any]:
@@ -80,7 +83,8 @@ def class_header(ir: Dict[str, Any], cls_id: str, cls: str) -> str:
     parent = unwrap(meta.get("parent"))
     if not parent:
         parent = class_parent_from_declare_ops(ir, cls)
-    if isinstance(parent, str) and parent:
+    parent = safe_qualified(parent, "")
+    if parent:
         return f"class {cls} extends {parent}"
     return f"class {cls}"
 
@@ -154,7 +158,7 @@ def _op_array_name(oa: Dict[str, Any]) -> Optional[str]:
 def _display_name(oa: Dict[str, Any], id_prefix: str, oid: str, fallback: str) -> str:
     # function_table keys are case-insensitive in PHP and may be normalized by
     # the dump. The op_array function_name keeps the source spelling.
-    return safe_name(_op_array_name(oa), "") or decode_hex_name_from_id(id_prefix, oid) or fallback
+    return safe_name(_op_array_name(oa), "") or safe_name(decode_hex_name_from_id(id_prefix, oid), "") or fallback
 
 
 def group_classes(ir: Dict[str, Any]) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:

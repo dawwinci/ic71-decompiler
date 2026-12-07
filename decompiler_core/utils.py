@@ -5,6 +5,11 @@ from typing import Any, Optional
 
 
 IDENT_RE = re.compile(r"^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$")
+# A namespaced name: identifier segments joined by "\", optional leading "\".
+QUALIFIED_IDENT_RE = re.compile(
+    r"^\\?[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*"
+    r"(?:\\[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)*$"
+)
 
 
 def unwrap(v: Any) -> Any:
@@ -33,8 +38,30 @@ def unwrap(v: Any) -> Any:
     return v.get("value")
 
 
+_PHP_STRING_NAMED = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\f": "\\f", "\x1b": "\\e"}
+
+
 def php_string(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r") + '"'
+    """Render a PHP double-quoted string literal that compiles back to `s`.
+
+    Double quotes keep control characters escaped (so the literal stays on one
+    physical line and later re-indentation cannot inject whitespace into it).
+    Everything double quotes would interpret is neutralised: `\\` and `"` are
+    escaped, `$` is escaped so no `$var` / `${…}` / `{$…}` interpolation can
+    happen, and non-printable bytes become `\\n`/`\\t`/…/`\\x..`. Printable
+    (including non-ASCII UTF-8) characters are emitted verbatim.
+    """
+    out = []
+    for ch in s:
+        if ch in ("\\", '"', "$"):
+            out.append("\\" + ch)
+        elif ch in _PHP_STRING_NAMED:
+            out.append(_PHP_STRING_NAMED[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append("\\x%02x" % ord(ch))
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
 
 
 def php_literal(v: Any) -> str:
@@ -62,6 +89,19 @@ def php_literal(v: Any) -> str:
 def safe_name(v: Any, fallback: str) -> str:
     v = unwrap(v)
     if isinstance(v, str) and IDENT_RE.match(v):
+        return v
+    return fallback
+
+
+def safe_qualified(v: Any, fallback: str) -> str:
+    """Validate a possibly namespaced name (class / constant reference).
+
+    Returns the name when it is a well-formed (optionally namespaced)
+    identifier, else `fallback`. Used before interpolating a decoded name into
+    emitted PHP so a garbled or hostile name cannot inject code.
+    """
+    v = unwrap(v)
+    if isinstance(v, str) and QUALIFIED_IDENT_RE.match(v):
         return v
     return fallback
 

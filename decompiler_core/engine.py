@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, List, Optional, Tuple
 
-from .utils import php_literal, safe_name, strip_redundant_parens, unwrap
+from .utils import IDENT_RE, php_literal, safe_name, safe_qualified, strip_redundant_parens, unwrap
 
 SUPERGLOBALS = {
     "_GET",
@@ -1470,9 +1470,16 @@ class Decompiler:
         return f"{fn}({target})"
 
     def _member_name(self, operand: Dict[str, Any], st: State) -> str:
-        """Property name operand: `name` for a literal, `{expr}` otherwise."""
+        """Property/method name after `->`: bareword for a plain identifier
+        literal, `{'…'}` for any other constant string, `{expr}` for a dynamic
+        operand. The braces keep a non-identifier name from being emitted as
+        raw code in `$obj->NAME`.
+        """
         if operand.get("type_name") == "IS_CONST":
-            return str(unwrap(operand.get("literal")) if "literal" in operand else self._literal_value(operand))
+            val = unwrap(operand.get("literal")) if "literal" in operand else self._literal_value(operand)
+            if isinstance(val, str) and IDENT_RE.match(val):
+                return val
+            return "{" + php_literal(val) + "}"
         return "{" + self.expr(operand, st) + "}"
 
     def _isset_var_target(self, op: Dict[str, Any], st: State) -> str:
@@ -1613,14 +1620,16 @@ class Decompiler:
 
         if name == "ZEND_FETCH_CONSTANT":
             val = unwrap(op["op2"].get("literal"))
-            self.set_tmp(op["result"], str(val), st)
+            # A constant reference is a bareword; guard against a garbled name
+            # by falling back to constant("…") rather than emitting raw text.
+            bareword = safe_qualified(val, "")
+            self.set_tmp(op["result"], bareword or ("constant(" + php_literal(val) + ")"), st)
         elif name in ("ZEND_FETCH_DIM_R", "ZEND_FETCH_DIM_FUNC_ARG", "ZEND_FETCH_DIM_W", "ZEND_FETCH_DIM_IS"):
             dim = self.op_lit(op["op2"]) if op["op2"].get("type_name") in ("IS_CONST", "IS_UNUSED") else self.expr(op["op2"], st)
             self.set_tmp(op["result"], self.expr(op["op1"], st) + "[" + dim + "]", st)
         elif name in ("ZEND_FETCH_OBJ_R", "ZEND_FETCH_OBJ_FUNC_ARG", "ZEND_FETCH_OBJ_W", "ZEND_FETCH_OBJ_IS"):
             base = self.expr(op["op1"], st) or "$this"
-            prop = unwrap(op["op2"].get("literal"))
-            self.set_tmp(op["result"], f"{base}->{prop}", st)
+            self.set_tmp(op["result"], f"{base}->{self._member_name(op['op2'], st)}", st)
         elif name == "ZEND_FETCH_THIS":
             self.set_tmp(op["result"], "$this", st)
         elif name in ("ZEND_FETCH_R", "ZEND_FETCH_W", "ZEND_FETCH_IS", "ZEND_FETCH_FUNC_ARG", "ZEND_FETCH_UNSET"):
@@ -1762,7 +1771,7 @@ class Decompiler:
             return out, adv
         elif name == "ZEND_ASSIGN_OBJ":
             recv = self.expr(op["op1"], st) or "$this"
-            left = recv + "->" + str(unwrap(op["op2"].get("literal")))
+            left = recv + "->" + self._member_name(op["op2"], st)
             val = "null"
             adv = 1
             if i + 1 < self.n and self.ops[i + 1].get("opcode_name") == "ZEND_OP_DATA":
@@ -1794,15 +1803,20 @@ class Decompiler:
         elif name in ("ZEND_BIND_LEXICAL", "ZEND_BIND_STATIC", "ZEND_SWITCH_STRING"):
             pass
         elif name == "ZEND_NEW":
-            cls = str(unwrap(op["op1"].get("literal")))
-            st.call_stack.append({"expr": f"new {cls}", "args": []})
+            raw_cls = unwrap(op["op1"].get("literal"))
+            cls = safe_qualified(raw_cls, "")
+            # A garbled class name cannot be spliced after `new ` (and PHP 7.1
+            # has no `new (expr)`); emit a valid placeholder and flag the real
+            # value in a comment instead of injecting it.
+            expr = f"new {cls}" if cls else f"new RecoveredClass /* unresolved class: {php_literal(raw_cls)} */"
+            st.call_stack.append({"expr": expr, "args": []})
         elif name == "ZEND_INIT_METHOD_CALL":
             recv = self.expr(op["op1"], st) or "$this"
-            method = unwrap(op["op2"].get("literal"))
-            st.call_stack.append({"expr": f"{recv}->{method}", "args": []})
+            st.call_stack.append({"expr": f"{recv}->{self._member_name(op['op2'], st)}", "args": []})
         elif name == "ZEND_INIT_STATIC_METHOD_CALL":
             cls = self._const_string(op["op1"]) or self.expr(op["op1"], st) or str(unwrap(op["op1"].get("literal")))
-            method = unwrap(op["op2"].get("literal"))
+            method_val = unwrap(op["op2"].get("literal"))
+            method = method_val if isinstance(method_val, str) and IDENT_RE.match(method_val) else "{" + php_literal(method_val) + "}"
             st.call_stack.append({"expr": f"{cls}::{method}", "args": []})
         elif name == "ZEND_INIT_DYNAMIC_CALL":
             st.call_stack.append({"expr": self.dynamic_callee_expr(op, st), "args": []})
