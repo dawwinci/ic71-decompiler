@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# opcode dumps and recovered sources are user data, not part of the tool
+*.opcodes.json
+*.opcodes.txt
+*_decoded.php
